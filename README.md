@@ -44,6 +44,7 @@
 - --repeat 的输出是汇总：acked/failed/elapsed/rate/p50/p95，--json 可脚本消费。
 - lann web 是单文件内嵌的本地控制台：发送、发现、启停监听、看日志、跑 doctor，全部通过本机 lann 子进程执行。
 - 网页默认 127.0.0.1:8787；手机或另一台机器访问用 --addr 0.0.0.0:8787。**没有登录**，只接受同源 POST，局域网暴露前确认网络可信。
+- 想让它常驻（关掉终端/回合后还在），用 scripts/web.sh start 0.0.0.0:8787；stop/status 同理。直接放后台的普通 job 可能被环境回收，所以脚本用 setsid 脱离终端。
 - 网页里的 send/discover 会自动用 <state-dir>/client 作为独立 state-dir，避免和监听共用 node id 而互相丢包。
 
 ## 配置
