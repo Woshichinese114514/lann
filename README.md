@@ -6,6 +6,7 @@
     lann send       # 构造 NOTIFY -> UDP 单播 -> 等 ACK
     lann discover   # 看在线节点（组播探测 + 静态 peer）
 
+- 文档：[协议](docs/protocol.md) · [架构/生命周期](docs/architecture.md)
 - 传输：UDP 单播（P2P），组播只用于发现；可选 HMAC-SHA256 预共享密钥
 - 可靠性：应用层 ACK + 重试；去重键 (SenderID, MsgID)
 - 零依赖：除 golang.org/x/net（逐网卡组播）外全部标准库，CGO 关闭，静态二进制

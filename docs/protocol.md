@@ -1,5 +1,7 @@
 # lann 线协议 v1
 
+> 组件划分、依赖方向、进程/goroutine 模型与 NOTIFY 时序见 [architecture.md](architecture.md)。
+
 所有多字节整数采用大端（big-endian）。一个 UDP 数据报承载一个帧。
 
 ## 帧格式
