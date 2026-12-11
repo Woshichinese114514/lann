@@ -346,7 +346,7 @@ func (e *Engine) handleNotify(ctx context.Context, frame *proto.Frame, pkt trans
 		e.deps.Log.Warn("notification delivery failed", "from", note.Sender, "title", note.Title, "err", deliverErr)
 		e.sendAck(ctx, pkt.Src, frame.Header.MsgID, proto.StatusRejected, deliverErr.Error())
 	} else {
-		e.deps.Log.Info("notification", "from", note.Sender, "src", pkt.Src, "level", note.Level, "title", note.Title, "body", note.Body)
+		e.deps.Log.Debug("notification handled", "from", note.Sender, "src", pkt.Src, "level", note.Level, "title", note.Title)
 		e.sendAck(ctx, pkt.Src, frame.Header.MsgID, proto.StatusOK, "")
 	}
 	if h.OnNotify != nil {

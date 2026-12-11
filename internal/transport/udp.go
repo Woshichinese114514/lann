@@ -80,6 +80,14 @@ func Open(ctx context.Context, opts Options, log *slog.Logger) (*UDPTransport, e
 	if err := pc.SetMulticastLoopback(true); err != nil {
 		log.Debug("transport: set multicast loopback", "err", err)
 	}
+	// Larger socket buffers keep fire-and-forget bursts from overflowing the
+	// kernel queue; acknowledged traffic is unaffected.
+	if err := udp.SetReadBuffer(4 << 20); err != nil {
+		log.Debug("transport: set read buffer", "err", err)
+	}
+	if err := udp.SetWriteBuffer(1 << 20); err != nil {
+		log.Debug("transport: set write buffer", "err", err)
+	}
 	boundPort := opts.Port
 	if local, ok := udp.LocalAddr().(*net.UDPAddr); ok {
 		boundPort = local.Port

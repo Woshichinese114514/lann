@@ -120,6 +120,23 @@ loopback 组播在本机可用；若 wlan0 组播被系统挡住，discover 会�
 
 Go 1.22+（本机用 1.27.5）；依赖固定 golang.org/x/net v0.33.0，GOPROXY 默认 goproxy.cn。
 
+## 压测
+
+    LANN_LOAD_N=1000 go test -tags integration ./test/ -run TestLoadLoopback -v
+
+本机（Android proot arm64）实测：
+
+| 场景 | 结果 |
+|---|---|
+| 1000 条顺序 ACK 发送 | 1000/1000 ack，1343 条/秒，p50 0.56ms / p95 1.3ms / p99 2.0ms |
+| 1000 条 fire-and-forget 突发 | 1000/1000 收到（87ms 发完） |
+| 2000 条顺序 ACK | 2000/2000 ack，1309 条/秒，p99 2.1ms，max 5.7ms |
+| 2000 条突发 | 2000/2000 收到（225ms） |
+| CLI 进程级 30 次 send | 30/30 ack，30 条通知，62ms/次 |
+| CLI 进程级 100 次 send | 100/100 ack，100 条通知，86ms/次 |
+
+突发是 UDP fire-and-forget，早期版本 1000 条突发只到 545/1000；把接收缓冲调到 4MB 后 2000 条也 100% 收到。CLI 每次调用都要起进程、读配置、开 socket，所以单次 60–90ms；需要高吞吐就别走多次进程，直接用引擎（send 加 --repeat 也留待后续）。
+
 ## 测试与已知限制
 
 - go test ./... 全绿；真实 socket 集成测试见 test/e2e_loopback_test.go（-tags integration）。
