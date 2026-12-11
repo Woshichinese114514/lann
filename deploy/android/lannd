@@ -1,0 +1,1062 @@
+#!/usr/bin/env bash
+# =============================================================================
+# lannd —— lann 的看护进程（supervisor，web-managed 版本）
+#
+# 为什么需要它：Android proot 里的 Ubuntu 没有 systemd / cron 自启，pid 1 不是
+# init，长驻进程退出后没人管。lannd 用纯 bash 看护 lann web，并保证 web 控制台
+# 里的监听（listener）一直在线。
+#
+# 分工（重要）：
+#   lann web   —— lannd 唯一直接看护的子进程；HTTP 8787 网页控制台。
+#   监听 listen —— 由 web 通过 POST /api/listen/start 拉起，归 web 管；lannd 只
+#                 轮询 /api/status 做监督，掉了就再 POST 一次。这样网页里的
+#                 「监听运行中 / 停止监听」状态永远和 lannd 一致，不会出现
+#                 lannd 另起监听导致的双份监听（网页会误报「监听未启动」）。
+#
+# 用法：
+#   lannd start | boot | stop | restart | status [--json] | logs [-f] [-n N] | run
+#
+# 状态目录（默认 ~/.config/lann/daemon，权限 700）：
+#   lannd.pid / status.json / lannd.log / web.log / web-listen.log
+#   （web-listen.log 是 web 拉起的监听进程的日志，web 写在这里）
+#
+# 配置：环境变量，或配置文件（LANND_CONF 指定，或脚本同目录 lannd.conf）；
+# 模板见 lannd.conf.example。依赖 bash + coreutils + curl（用来问 web API）。
+# =============================================================================
+
+set -u
+umask 077
+
+# ---------------------------------------------------------------------------
+# 自身路径（从任何 cwd 调用都能工作）
+# ---------------------------------------------------------------------------
+_SELF_RAW=${BASH_SOURCE[0]:-$0}
+case $_SELF_RAW in
+	/*) SELF=$_SELF_RAW ;;
+	*) SELF=$(CDPATH= cd -- "$(dirname -- "$_SELF_RAW")" 2>/dev/null && pwd)/$(basename -- "$_SELF_RAW") ;;
+esac
+SELF=$(readlink -f -- "$SELF" 2>/dev/null || printf '%s' "$SELF")
+SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$SELF")" 2>/dev/null && pwd)
+
+resolve_abs() { # $1=路径；相对路径按脚本所在目录解析
+	case ${1:-} in
+		/*) printf '%s' "$1" ;;
+		'') printf '' ;;
+		*) printf '%s/%s' "$SCRIPT_DIR" "$1" ;;
+	esac
+}
+
+# ---------------------------------------------------------------------------
+# 配置：先读配置文件，再补默认值（配置里可以覆盖下面所有变量）
+# ---------------------------------------------------------------------------
+LANND_CONF=${LANND_CONF:-}
+if [ -z "$LANND_CONF" ] && [ -f "$SCRIPT_DIR/lannd.conf" ]; then
+	LANND_CONF=$SCRIPT_DIR/lannd.conf
+fi
+if [ -n "$LANND_CONF" ]; then
+	if [ -r "$LANND_CONF" ]; then
+		# shellcheck disable=SC1090
+		. "$LANND_CONF"
+	else
+		printf 'lannd: 配置文件不可读：%s\n' "$LANND_CONF" >&2
+	fi
+fi
+
+: "${LANND_STATE:=${HOME:-/root}/.config/lann/daemon}"
+: "${LANND_WEB_ADDR:=0.0.0.0:8787}"
+: "${LANND_WEB_ARGS:=}"
+: "${LANND_NOTIFIER:=}"
+
+# LANN_BIN：默认本脚本../../lann（仓库根二进制），不存在则回退 PATH 里的 lann
+if [ -z "${LANN_BIN:-}" ]; then
+	if [ -x "$SCRIPT_DIR/../../lann" ]; then
+		LANN_BIN=$(readlink -f -- "$SCRIPT_DIR/../../lann" 2>/dev/null || printf '%s' "$SCRIPT_DIR/../../lann")
+	else
+		LANN_BIN=$(command -v lann 2>/dev/null || true)
+	fi
+fi
+if [ -n "${LANN_BIN:-}" ]; then
+	LANN_BIN=$(resolve_abs "$LANN_BIN")
+fi
+LANN_BIN=${LANN_BIN:-}
+
+LANND_STATE=$(resolve_abs "$LANND_STATE")
+LANND_STATE=${LANND_STATE%/}
+[ -n "$LANND_STATE" ] || LANND_STATE=/
+if ! mkdir -p -- "$LANND_STATE"; then
+	printf 'lannd: 无法创建状态目录 %s\n' "$LANND_STATE" >&2
+	exit 1
+fi
+chmod 700 -- "$LANND_STATE" 2>/dev/null || true
+
+PID_FILE=$LANND_STATE/lannd.pid
+STATUS_FILE=$LANND_STATE/status.json
+LANND_LOG=$LANND_STATE/lannd.log
+WEB_LOG=$LANND_STATE/web.log
+LISTEN_LOG=$LANND_STATE/web-listen.log
+LOCK_FILE=$LANND_STATE/lannd.lock
+
+# 等待参数
+API_WAIT=10          # 等 web API 可达（秒）
+LISTEN_WAIT=8        # 等监听在 API 里 running=true（秒）
+WEB_STOP_GRACE=60    # supervisor 里停 web 的宽限（0.1s 单位 = 6s）
+SUP_STOP_GRACE=80    # lannd stop 等看护进程退出的宽限（8s）
+LISTEN_STOP_GRACE=30 # 清孤儿监听时等它退出的宽限（3s）
+
+# ---------------------------------------------------------------------------
+# 小工具
+# ---------------------------------------------------------------------------
+now_s() { date +%s; }
+iso_now() { date +%Y-%m-%dT%H:%M:%S%:z; }
+
+log() { # $1=级别 其余=消息；只写文件，前台 run 时才同时输出到 stderr
+	local level=$1
+	shift
+	local line
+	line=$(printf 'time=%s level=%s msg="%s"' "$(date +%Y-%m-%dT%H:%M:%S%:z)" "$level" "$*")
+	printf '%s\n' "$line" >>"$LANND_LOG" 2>/dev/null || true
+	if [ "${LOG_STDERR:-0}" = 1 ]; then
+		printf '%s\n' "$line" >&2
+	fi
+}
+
+json_escape() { # 只处理反斜杠和双引号（值都是我们自己生成的短字符串）
+	local s=${1:-}
+	s=${s//\\/\\\\}
+	s=${s//\"/\\\"}
+	printf '%s' "$s"
+}
+
+web_host() {
+	case $LANND_WEB_ADDR in
+		'['*) printf '[::1]' ;;
+		*) printf '127.0.0.1' ;;
+	esac
+}
+web_port() { printf '%s' "${LANND_WEB_ADDR##*:}"; }
+web_url() { printf 'http://%s:%s' "$(web_host)" "$(web_port)"; }
+api_base() { printf 'http://%s:%s' "$(web_host)" "$(web_port)"; }
+
+# pid 是否存活；/proc/<pid>/stat 的 Z 状态（僵尸）算死亡
+pid_alive() {
+	local pid=${1:-} state=''
+	case $pid in ''|*[!0-9]*) return 1 ;; esac
+	[ "$pid" -gt 0 ] || return 1
+	kill -0 "$pid" 2>/dev/null || return 1
+	if [ -r "/proc/$pid/stat" ]; then
+		state=$(awk '{print $3}' "/proc/$pid/stat" 2>/dev/null || true)
+		[ "$state" != Z ] || return 1
+	fi
+	return 0
+}
+
+cmdline_of() { # 打印 /proc/<pid>/cmdline（NUL -> 空格），失败返回 1
+	local pid=${1:-}
+	[ -r "/proc/$pid/cmdline" ] || return 1
+	tr '\0' ' ' <"/proc/$pid/cmdline" 2>/dev/null
+}
+
+same_binary() { # $1=可执行路径：是否就是我们的 $LANN_BIN
+	local p=${1:-}
+	[ -n "$p" ] || return 1
+	[ "$p" = "$LANN_BIN" ] && return 0
+	local r=''
+	r=$(readlink -f -- "$p" 2>/dev/null || true)
+	[ -n "$r" ] && [ "$r" = "$LANN_BIN" ] && return 0
+	return 1
+}
+
+# ---- web 的 HTTP API（监听的真相在这里） ----------------------------------
+fetch_api() { # 输出 GET /api/status 的 JSON；失败返回 1
+	command -v curl >/dev/null 2>&1 || return 1
+	curl -fsS --max-time 2 "$(api_base)/api/status" 2>/dev/null
+}
+
+api_listen_start() { # POST /api/listen/start
+	curl -fsS --max-time 5 -X POST "$(api_base)/api/listen/start" 2>/dev/null
+}
+
+api_get() { # $1=JSON $2=字段；从 /api/status 里取
+	local j=${1:-} key=${2:-} re=''
+	[ -n "$j" ] || return 1
+	case $key in
+		notifier)       re='"notifier":"([^"]*)"' ;;
+		listen_running) re='"listen":[{][^}]*"running":(true|false)' ;;
+		listen_pid)     re='"listen":[{][^}]*"pid":([0-9]+)' ;;
+		listen_log)     re='"listen":[{][^}]*"log_path":"([^"]*)"' ;;
+		*) return 1 ;;
+	esac
+	[[ $j =~ $re ]] || return 1
+	printf '%s' "${BASH_REMATCH[1]}"
+}
+
+api_listen_is_running() {
+	local api='' lr=''
+	api=$(fetch_api || true)
+	[ -n "$api" ] || return 1
+	lr=$(api_get "$api" listen_running || true)
+	[ "$lr" = true ]
+}
+
+# ---- status.json（写给 dsh-go 插件的单行 JSON） -----------------------------
+status_get() { # $1=字段名
+	local key=${1:-} j='' re=''
+	[ -r "$STATUS_FILE" ] || return 1
+	j=$(tr -d '\n' <"$STATUS_FILE" 2>/dev/null) || return 1
+	[ -n "$j" ] || return 1
+	case $key in
+		sup_pid)         re='"pid":([0-9]+)' ;;
+		started_at)      re='"started_at":"([^"]*)"' ;;
+		uptime_s)        re='"uptime_s":([0-9]+)' ;;
+		web_addr)        re='"web_addr":"([^"]*)"' ;;
+		web_pid)         re='"web":[{]"pid":([0-9]+)' ;;
+		web_running)     re='"web":[{]"pid":[0-9]+,"running":(true|false)' ;;
+		web_restarts)    re='"web":[{][^}]*"restarts":([0-9]+)' ;;
+		listen_pid)      re='"listen":[{]"pid":([0-9]+)' ;;
+		listen_running)  re='"listen":[{]"pid":[0-9]+,"running":(true|false)' ;;
+		listen_restarts) re='"listen":[{][^}]*"restarts":([0-9]+)' ;;
+		listen_log)      re='"listen":[{][^}]*"log_path":"([^"]*)"' ;;
+		notifier)        re='"notifier":"([^"]*)"' ;;
+		*) return 1 ;;
+	esac
+	[[ $j =~ $re ]] || return 1
+	printf '%s' "${BASH_REMATCH[1]}"
+}
+
+# 写 status.json（原子写：临时文件 + mv）；字段顺序与 README 的 schema 一致
+atomic_status_write() { # running sup_pid started_at uptime web_pid web_running web_restarts listen_pid listen_running listen_restarts notifier
+	local tmp=$STATUS_FILE.tmp.$$
+	if ! printf '{"running":%s,"pid":%s,"started_at":"%s","uptime_s":%s,"web_addr":"%s","web_url":"%s","notifier":"%s","web":{"pid":%s,"running":%s,"restarts":%s},"listen":{"pid":%s,"running":%s,"restarts":%s,"log_path":"%s"}}\n' \
+		"${1:-false}" "${2:-0}" "$(json_escape "${3:-}")" "${4:-0}" \
+		"$(json_escape "$LANND_WEB_ADDR")" "$(json_escape "$(web_url)")" \
+		"$(json_escape "${11:-}")" \
+		"${5:-0}" "${6:-false}" "${7:-0}" \
+		"${8:-0}" "${9:-false}" "${10:-0}" \
+		"$(json_escape "$LISTEN_LOG")" >"$tmp" 2>/dev/null; then
+		rm -f -- "$tmp"
+		return 1
+	fi
+	if ! mv -f -- "$tmp" "$STATUS_FILE" 2>/dev/null; then
+		rm -f -- "$tmp"
+		return 1
+	fi
+	return 0
+}
+
+# notifier：优先 LANND_NOTIFIER，其次 lann 配置里的 notify.backend（缺省 auto）。
+# lannd 不设置通知后端：Android 后端由 lann 自己的 config.json 决定。
+resolve_notifier() {
+	if [ -n "${LANND_NOTIFIER:-}" ]; then
+		printf '%s' "$LANND_NOTIFIER"
+		return 0
+	fi
+	local cfg_dir cfg b=''
+	cfg_dir=${XDG_CONFIG_HOME:-${HOME:-/root}/.config}
+	cfg=$cfg_dir/lann/config.json
+	if [ -r "$cfg" ]; then
+		b=$(grep -o '"backend"[[:space:]]*:[[:space:]]*"[^"]*"' "$cfg" 2>/dev/null | tail -n 1 |
+			sed -e 's/.*:[[:space:]]*"//' -e 's/"$//')
+	fi
+	[ -n "${b:-}" ] || b=auto
+	printf '%s' "$b"
+}
+
+fmt_uptime() { # 秒 -> 人类可读
+	local s=${1:-0}
+	case $s in ''|*[!0-9]*) s=0 ;; esac
+	if [ "$s" -lt 60 ]; then
+		printf '%ss' "$s"
+	elif [ "$s" -lt 3600 ]; then
+		printf '%sm%ss' $((s / 60)) $((s % 60))
+	elif [ "$s" -lt 86400 ]; then
+		printf '%sh%sm' $((s / 3600)) $((s % 3600 / 60))
+	else
+		printf '%sd%sh' $((s / 86400)) $((s % 86400 / 3600))
+	fi
+}
+
+fmt_child() { # $1=pid $2=重启次数 $3=额外说明
+	if [ "${1:-0}" -gt 0 ] 2>/dev/null; then
+		printf 'pid=%s(运行中,重启%s次%s)' "$1" "${2:-0}" "${3:-}"
+	else
+		printf 'pid=0(未运行,重启%s次%s)' "${2:-0}" "${3:-}"
+	fi
+}
+
+warn_no_auth() { # web 没有认证，绑非 loopback 时提示
+	case $LANND_WEB_ADDR in
+		127.0.0.1:*|localhost:*|'[::1]':*) return 0 ;;
+	esac
+	printf '警告: lann web 没有任何认证，当前绑定 %s；局域网内任何人都能发通知 / 看状态 / 启停监听，仅限可信网络（或改 LANND_WEB_ADDR=127.0.0.1:8787 走 Tailscale / 端口转发）。\n' "$LANND_WEB_ADDR" >&2
+}
+
+# ---------------------------------------------------------------------------
+# 看护进程 pid / 单实例锁
+# ---------------------------------------------------------------------------
+read_supervisor_pid() { # 打印活着的看护进程 pid；不满足则返回 1
+	local pid='' expected='' cmd=''
+	[ -r "$PID_FILE" ] || return 1
+	pid=$(head -n 1 -- "$PID_FILE" 2>/dev/null | tr -dc '0-9')
+	[ -n "$pid" ] || return 1
+	pid_alive "$pid" || return 1
+	expected=$(sed -n '2p' -- "$PID_FILE" 2>/dev/null || true)
+	[ -n "$expected" ] || expected=$SELF
+	cmd=$(cmdline_of "$pid") || return 1
+	case $cmd in
+		*"$expected"*) ;;
+		*) return 1 ;;
+	esac
+	printf '%s' "$pid"
+}
+
+LOCK_HELD=0
+acquire_lock() {
+	[ "$LOCK_HELD" = 1 ] && return 0
+	if command -v flock >/dev/null 2>&1; then
+		# 固定 fd 9 持有 flock；进程退出（含 kill -9）时内核自动释放
+		if ! exec 9>>"$LOCK_FILE"; then
+			return 1
+		fi
+		if ! flock -n 9; then
+			exec 9>&-
+			return 1
+		fi
+		LOCK_HELD=1
+		return 0
+	fi
+	# 退化方案：mkdir 原子锁 + pid 记录
+	local lockdir=$LOCK_FILE.d owner=''
+	if mkdir -- "$lockdir" 2>/dev/null; then
+		printf '%s\n' "$$" >"$lockdir/pid"
+		LOCK_HELD=1
+		return 0
+	fi
+	owner=$(cat "$lockdir/pid" 2>/dev/null || true)
+	if [ -n "$owner" ] && ! pid_alive "$owner"; then
+		rm -rf -- "$lockdir"
+		if mkdir -- "$lockdir" 2>/dev/null; then
+			printf '%s\n' "$$" >"$lockdir/pid"
+			LOCK_HELD=1
+			return 0
+		fi
+	fi
+	return 1
+}
+
+release_lock() {
+	[ "$LOCK_HELD" = 1 ] || return 0
+	if command -v flock >/dev/null 2>&1; then
+		exec 9>&-
+	fi
+	rm -rf -- "$LOCK_FILE.d"
+	LOCK_HELD=0
+}
+
+# ---------------------------------------------------------------------------
+# 残留清理：扫 /proc/*/cmdline，只杀同时满足「可执行路径 == 我们的 $LANN_BIN」
+# 且命令行含本守护特征串的进程。绝不按进程名泛杀。
+# ---------------------------------------------------------------------------
+scan_listener_pids() { # 监听：$LANN_BIN listen ... --log-file $LANND_STATE/web-listen.log
+	local d pid cmd first
+	for d in /proc/[0-9]*; do
+		[ -d "$d" ] || continue
+		pid=${d##*/}
+		[ "$pid" = "$$" ] && continue
+		[ "$pid" = "${WEB_PID:-0}" ] && continue
+		[ -r "$d/cmdline" ] || continue
+		cmd=$(tr '\0' ' ' <"$d/cmdline" 2>/dev/null) || continue
+		[ -n "$cmd" ] || continue
+		first=${cmd%% *}
+		same_binary "$first" || continue
+		case $cmd in *" listen "*) ;; *) continue ;; esac
+		case $cmd in *"$LISTEN_LOG"*) printf '%s\n' "$pid" ;; esac
+	done
+}
+
+scan_web_pids() { # web：$LANN_BIN web ... --addr $LANND_WEB_ADDR
+	local d pid cmd first
+	for d in /proc/[0-9]*; do
+		[ -d "$d" ] || continue
+		pid=${d##*/}
+		[ "$pid" = "$$" ] && continue
+		[ "$pid" = "${WEB_PID:-0}" ] && continue
+		[ -r "$d/cmdline" ] || continue
+		cmd=$(tr '\0' ' ' <"$d/cmdline" 2>/dev/null) || continue
+		[ -n "$cmd" ] || continue
+		first=${cmd%% *}
+		same_binary "$first" || continue
+		case $cmd in *" web "*) ;; *) continue ;; esac
+		case $cmd in *"--addr $LANND_WEB_ADDR"*) printf '%s\n' "$pid" ;; esac
+	done
+}
+
+stop_pid() { # $1=pid $2=描述 $3=宽限(0.1s)
+	local pid=${1:-} desc=${2:-进程} limit=${3:-30} i=0
+	pid_alive "$pid" || return 0
+	log WARN "结束 ${desc} pid=$pid"
+	kill -TERM "$pid" 2>/dev/null || true
+	while pid_alive "$pid" && [ "$i" -lt "$limit" ]; do
+		sleep 0.1
+		i=$((i + 1))
+	done
+	if pid_alive "$pid"; then
+		log WARN "${desc} pid=$pid 未响应 TERM，发送 KILL"
+		kill -KILL "$pid" 2>/dev/null || true
+		sleep 0.2
+	fi
+	return 0
+}
+
+cleanup_listener_orphans() {
+	local pids pid
+	pids=$(scan_listener_pids || true)
+	[ -n "${pids:-}" ] || return 0
+	for pid in $pids; do
+		stop_pid "$pid" "孤儿监听" "$LISTEN_STOP_GRACE"
+	done
+	sleep 0.3 # 等 UDP 47890 释放
+	return 0
+}
+
+cleanup_web_orphans() {
+	local pids pid
+	pids=$(scan_web_pids || true)
+	[ -n "${pids:-}" ] || return 0
+	for pid in $pids; do
+		stop_pid "$pid" "残留 web" "$WEB_STOP_GRACE"
+	done
+	# web 没了，它的监听子进程可能变孤儿，跟着清
+	cleanup_listener_orphans
+	return 0
+}
+
+# ---------------------------------------------------------------------------
+# 起 web / 等 API / 保证监听（POST /api/listen/start）
+# ---------------------------------------------------------------------------
+spawn_web() {
+	# --state-dir 指到我们的状态目录，这样监听的日志稳定落在
+	# $LANND_STATE/web-listen.log（web 用 <state-dir>/web-listen.log），
+	# 残留清理也能按这个路径精确匹配；~/.config/lann 里不写任何东西。
+	# shellcheck disable=SC2086
+	"$LANN_BIN" web --addr "$LANND_WEB_ADDR" --log-level info --state-dir "$LANND_STATE" ${LANND_WEB_ARGS:-} >>"$WEB_LOG" 2>&1 &
+	WEB_PID=$!
+	WEB_UP_SINCE=$(now_s)
+	if [ "$WEB_STARTED" = 1 ]; then
+		WEB_RESTARTS=$((WEB_RESTARTS + 1))
+		log WARN "重启 web pid=$WEB_PID（累计重启 $WEB_RESTARTS 次）"
+	else
+		WEB_STARTED=1
+		log INFO "启动 web pid=$WEB_PID addr=$LANND_WEB_ADDR"
+	fi
+	return 0
+}
+
+wait_api_ready() { # 等 web API 可达；最多 $API_WAIT 秒。成功 0
+	local deadline=$(( $(now_s) + API_WAIT ))
+	while [ "$(now_s)" -le "$deadline" ]; do
+		[ "${STOP:-0}" = 1 ] && return 1
+		pid_alive "$WEB_PID" || return 1
+		if fetch_api >/dev/null 2>&1; then
+			return 0
+		fi
+		sleep 0.25
+	done
+	log WARN "web API ${API_WAIT}s 内不可达"
+	return 1
+}
+
+wait_listen_running() { # 等 API 说 listen.running=true；最多 $1 秒
+	local limit=${1:-$LISTEN_WAIT}
+	local deadline=$(( $(now_s) + limit )) api='' lr=''
+	while [ "$(now_s)" -le "$deadline" ]; do
+		[ "${STOP:-0}" = 1 ] && return 1
+		pid_alive "$WEB_PID" || return 1
+		api=$(fetch_api || true)
+		if [ -n "$api" ]; then
+			lr=$(api_get "$api" listen_running || true)
+			[ "$lr" = true ] && return 0
+		fi
+		sleep 0.25
+	done
+	return 1
+}
+
+refresh_listen_state() { # 用 API 的最新值刷新 LISTEN_PID / LISTEN_RUNNING
+	local api='' lr='' lp=''
+	api=$(fetch_api || true)
+	[ -n "$api" ] || return 1
+	lr=$(api_get "$api" listen_running || true)
+	if [ "$lr" = true ]; then
+		lp=$(api_get "$api" listen_pid || true)
+		LISTEN_PID=${lp:-0}
+		LISTEN_RUNNING=true
+		return 0
+	fi
+	LISTEN_PID=0
+	LISTEN_RUNNING=false
+	return 1
+}
+
+ensure_listener() { # 不在跑就 POST /api/listen/start；失败清残留再重试一次
+	local attempt
+	for attempt in 1 2; do
+		if api_listen_is_running; then
+			return 0
+		fi
+		if api_listen_start >/dev/null 2>&1; then
+			if wait_listen_running "$LISTEN_WAIT"; then
+				return 0
+			fi
+			log WARN "POST /api/listen/start 成功但 ${LISTEN_WAIT}s 内监听未就绪（第 $attempt 次）"
+		else
+			log WARN "POST /api/listen/start 失败（第 $attempt 次）"
+		fi
+		if [ "$attempt" = 1 ]; then
+			log WARN "先清理一次残留监听，再重试"
+			cleanup_listener_orphans
+			sleep 0.5
+		fi
+	done
+	return 1
+}
+
+# ---------------------------------------------------------------------------
+# start / boot
+# ---------------------------------------------------------------------------
+check_prereq() {
+	if [ -z "${LANN_BIN:-}" ] || [ ! -x "$LANN_BIN" ]; then
+		printf 'lannd: 找不到可执行的 lann（LANN_BIN=%s）\n' "${LANN_BIN:-未设置}" >&2
+		printf '  先构建： cd <repo> && PATH=$PATH:/usr/local/go/bin make build\n' >&2
+		printf '  或指定： LANN_BIN=/path/to/lann %s start\n' "$SELF" >&2
+		return 1
+	fi
+	if ! command -v curl >/dev/null 2>&1; then
+		printf 'lannd: 需要 curl（用来问 lann web 的 /api/status），请先安装\n' >&2
+		return 1
+	fi
+	return 0
+}
+
+cmd_start() {
+	local sup
+	sup=$(read_supervisor_pid || true)
+	if [ -n "${sup:-}" ]; then
+		printf 'lannd 已在运行 (pid %s)，无需重复启动；重启用 lannd restart\n' "$sup"
+		return 0
+	fi
+	rm -f -- "$PID_FILE"
+	check_prereq || return 1
+
+	# 先清掉上次硬杀留下的 web / 监听孤儿，避免 8787 / 47890 冲突
+	cleanup_web_orphans
+	cleanup_listener_orphans
+
+	# setsid 脱离当前会话/终端，nohup 防 SIGHUP，stdio 全部进 lannd.log
+	LANND_DETACHED=1 setsid nohup "$SELF" run >>"$LANND_LOG" 2>&1 </dev/null &
+	disown 2>/dev/null || true
+
+	# 最多等 ~28s：看护进程活着 + web 在跑 + 监听在跑（API 也确认为 true）
+	local i=0 sup2='' wpid='' lpid='' lrun='' api='' ok=0
+	while [ "$i" -lt 140 ]; do
+		sup2=$(read_supervisor_pid || true)
+		if [ -z "${sup2:-}" ]; then
+			i=$((i + 4)) # 看护进程没起来/已退出，加速到失败
+			sleep 0.2
+			continue
+		fi
+		wpid=$(status_get web_pid 2>/dev/null || true)
+		lpid=$(status_get listen_pid 2>/dev/null || true)
+		lrun=$(status_get listen_running 2>/dev/null || true)
+		if [ -n "${wpid:-}" ] && [ "$wpid" -gt 0 ] 2>/dev/null && pid_alive "$wpid" &&
+			[ "${lrun:-false}" = true ]; then
+			api=$(fetch_api || true)
+			if [ -n "$api" ] && [ "$(api_get "$api" listen_running || true)" = true ]; then
+				ok=1
+				break
+			fi
+		fi
+		sleep 0.2
+		i=$((i + 1))
+	done
+
+	if [ "$ok" != 1 ]; then
+		printf 'lannd: 启动未完全成功（web 或监听没就绪）\n' >&2
+		printf '  看日志: %s logs -n 60\n' "$SELF" >&2
+		if [ -r "$LANND_LOG" ]; then
+			tail -n 20 -- "$LANND_LOG" >&2 2>/dev/null || true
+		fi
+		return 1
+	fi
+	printf 'lannd 已启动 (supervisor pid %s)\n' "$sup2"
+	printf '  web  pid=%s  %s\n' "$wpid" "$(web_url)"
+	printf '  监听 pid=%s（由 lann web 管理）\n' "$lpid"
+	printf '  状态: %s\n' "$STATUS_FILE"
+	warn_no_auth
+	return 0
+}
+
+# ---------------------------------------------------------------------------
+# stop / restart
+# ---------------------------------------------------------------------------
+write_stopped_status() { # 停止后复位状态
+	atomic_status_write false 0 '' 0 0 false 0 0 false 0 "$(resolve_notifier)" || true
+}
+
+cmd_stop() {
+	local sup i
+	sup=$(read_supervisor_pid || true)
+	if [ -n "${sup:-}" ]; then
+		log INFO "stop: 向看护进程 pid=$sup 发送 TERM（它会先优雅停掉 web 和监听）"
+		kill -TERM "$sup" 2>/dev/null || true
+		i=0
+		while pid_alive "$sup" && [ "$i" -lt "$SUP_STOP_GRACE" ]; do
+			sleep 0.1
+			i=$((i + 1))
+		done
+		if pid_alive "$sup"; then
+			log WARN "看护进程 pid=$sup 未响应 TERM，发送 KILL"
+			printf 'lannd: 看护进程未响应，强制结束 pid=%s\n' "$sup" >&2
+			kill -KILL "$sup" 2>/dev/null || true
+			sleep 0.5
+		fi
+	else
+		if [ -e "$PID_FILE" ]; then
+			log INFO "stop: 清理陈旧 pid 文件（没有存活的看护进程）"
+		fi
+	fi
+	rm -f -- "$PID_FILE"
+	# 双保险：看护进程被 -9 时可能留下 web / 监听孤儿
+	cleanup_web_orphans
+	cleanup_listener_orphans
+	write_stopped_status
+	if [ -n "${sup:-}" ]; then
+		printf 'lannd 已停止 (原 supervisor pid %s)，web 与监听已关闭\n' "$sup"
+	else
+		printf 'lannd 未在运行（已清理残留）\n'
+	fi
+	return 0
+}
+
+cmd_restart() {
+	cmd_stop
+	cmd_start
+}
+
+
+# ---------------------------------------------------------------------------
+# status（人读 / --json）
+# ---------------------------------------------------------------------------
+sanitize_int() { # $1=值 $2=默认
+	local v=${1:-}
+	case $v in ''|*[!0-9]*) printf '%s' "${2:-0}" ;; *) printf '%s' "$v" ;; esac
+}
+
+cmd_status() {
+	local want_json=0 arg
+	while [ $# -gt 0 ]; do
+		arg=$1
+		case $arg in
+			--json) want_json=1 ;;
+			-h|--help) usage; return 0 ;;
+			*)
+				printf 'lannd: status 未知参数: %s\n' "$arg" >&2
+				return 2
+				;;
+		esac
+		shift
+	done
+
+	local sup='' running=false
+	sup=$(read_supervisor_pid || true)
+	if [ -n "${sup:-}" ]; then running=true; fi
+
+	local lpid=0 wpid=0 lr=0 wr=0 started='' uptime=0 lrun=false wrun=false
+	lr=$(sanitize_int "$(status_get listen_restarts 2>/dev/null || true)" 0)
+	wr=$(sanitize_int "$(status_get web_restarts 2>/dev/null || true)" 0)
+
+	local api=''
+	if [ "$running" = true ]; then
+		wpid=$(sanitize_int "$(status_get web_pid 2>/dev/null || true)" 0)
+		pid_alive "$wpid" || wpid=0
+		if [ "$(status_get sup_pid 2>/dev/null || true)" = "$sup" ]; then
+			started=$(status_get started_at 2>/dev/null || true)
+			uptime=$(sanitize_int "$(status_get uptime_s 2>/dev/null || true)" 0)
+		fi
+		# 监听的真相来自 web API
+		api=$(fetch_api || true)
+		if [ -n "$api" ] && [ "$(api_get "$api" listen_running || true)" = true ]; then
+			lpid=$(sanitize_int "$(api_get "$api" listen_pid 2>/dev/null || true)" 0)
+			lrun=true
+		else
+			# API 不可达时退回 status.json，但要用 /proc 校验 pid 真是监听进程
+			lpid=$(sanitize_int "$(status_get listen_pid 2>/dev/null || true)" 0)
+			if [ "$lpid" -gt 0 ] && pid_alive "$lpid"; then
+				local c0=''
+				c0=$(cmdline_of "$lpid" 2>/dev/null || true)
+				c0=${c0%% *}
+				if same_binary "${c0:-}" && [ "${c0%% *}" != "" ]; then
+					case $(cmdline_of "$lpid" 2>/dev/null || true) in
+						*"$LISTEN_LOG"*) lrun=true ;;
+						*) lpid=0 ;;
+					esac
+				else
+					lpid=0
+				fi
+			else
+				lpid=0
+			fi
+		fi
+	else
+		lpid=0
+		wpid=0
+	fi
+	wrun=false
+	[ "$wpid" -gt 0 ] && wrun=true
+
+	# status.json 还没写/被截断时，用 pid 文件 mtime 兜底算 started_at
+	if [ "$running" = true ] && [ -z "${started:-}" ] && [ -r "$PID_FILE" ]; then
+		started=$(date -r "$PID_FILE" +%Y-%m-%dT%H:%M:%S%:z 2>/dev/null || true)
+	fi
+	if [ -n "${started:-}" ]; then
+		local ep=''
+		ep=$(date -d "$started" +%s 2>/dev/null || true)
+		if [ -n "$ep" ]; then uptime=$(( $(now_s) - ep )); fi
+	fi
+	uptime=$(sanitize_int "$uptime" 0)
+	[ "$uptime" -ge 0 ] 2>/dev/null || uptime=0
+
+	local notifier=''
+	if [ -n "$api" ]; then
+		notifier=$(api_get "$api" notifier || true)
+	fi
+	[ -n "${notifier:-}" ] || notifier=$(resolve_notifier)
+
+	if [ "$want_json" = 1 ]; then
+		printf '{"running":%s,"pid":%s,"started_at":"%s","uptime_s":%s,"web_addr":"%s","web_url":"%s","notifier":"%s","web":{"pid":%s,"running":%s,"restarts":%s},"listen":{"pid":%s,"running":%s,"restarts":%s,"log_path":"%s"}}\n' \
+			"$running" "${sup:-0}" "$(json_escape "${started:-}")" "$uptime" \
+			"$(json_escape "$LANND_WEB_ADDR")" "$(json_escape "$(web_url)")" "$(json_escape "$notifier")" \
+			"$wpid" "$wrun" "$wr" \
+			"$lpid" "$lrun" "$lr" "$(json_escape "$LISTEN_LOG")"
+		return 0
+	fi
+
+	if [ "$running" = true ]; then
+		printf 'lannd: 运行中 pid=%s 已运行 %s\n' "$sup" "$(fmt_uptime "$uptime")"
+		printf '  web:    %s  %s\n' "$(fmt_child "$wpid" "$wr")" "$(web_url)"
+		printf '  监听:   %s  （由 lann web 管理；网页点「停止监听」会在 2s 内被拉回）\n' "$(fmt_child "$lpid" "$lr")"
+		printf '  notifier=%s  web_addr=%s  状态文件=%s\n' "$notifier" "$LANND_WEB_ADDR" "$STATUS_FILE"
+		printf '  日志: %s\n' "$LANND_LOG"
+	else
+		printf 'lannd: 未运行\n'
+		printf '  web_addr=%s  notifier=%s  重启计数 web=%s listen=%s\n' \
+			"$LANND_WEB_ADDR" "$notifier" "$wr" "$lr"
+		printf '  启动: %s start\n' "$SELF"
+	fi
+	return 0
+}
+
+# ---------------------------------------------------------------------------
+# 看护循环（内部用；start 会 setsid 后台调用）
+# ---------------------------------------------------------------------------
+STOP=0
+STARTED_EPOCH=0
+STARTED_ISO=''
+WEB_PID=0 WEB_RESTARTS=0 WEB_BACKOFF=0 WEB_NEXT_AT=0 WEB_UP_SINCE=0 WEB_STARTED=0
+LISTEN_PID=0 LISTEN_RUNNING=false LISTEN_RESTARTS=0 LISTEN_EVER_UP=0 LISTEN_BACKOFF=0 LISTEN_NEXT_AT=0
+LAST_NOTIFIER=''
+
+backoff_delay() { # 第 N 次连续退避 -> 1,2,4,8,15,30(s) 封顶
+	case ${1:-1} in
+		1) printf 1 ;;
+		2) printf 2 ;;
+		3) printf 4 ;;
+		4) printf 8 ;;
+		5) printf 15 ;;
+		*) printf 30 ;;
+	esac
+}
+
+write_running_status() {
+	local now wrun=false lrun=false
+	now=$(now_s)
+	pid_alive "$WEB_PID" && wrun=true
+	[ "$LISTEN_RUNNING" = true ] && lrun=true
+	atomic_status_write true "$$" "$STARTED_ISO" $((now - STARTED_EPOCH)) \
+		"$WEB_PID" "$wrun" "$WEB_RESTARTS" \
+		"$LISTEN_PID" "$lrun" "$LISTEN_RESTARTS" \
+		"$LAST_NOTIFIER" || true
+}
+
+web_died() { # web 子进程退出：记录退出码、安排退避重启
+	local pid=$WEB_PID st=0 delay
+	WEB_PID=0
+	wait "$pid" 2>/dev/null
+	st=$?
+	[ "$st" -eq 127 ] && st=0
+	WEB_BACKOFF=$((WEB_BACKOFF + 1))
+	delay=$(backoff_delay "$WEB_BACKOFF")
+	WEB_NEXT_AT=$(( $(now_s) + delay ))
+	LISTEN_PID=0
+	LISTEN_RUNNING=false
+	log WARN "web(pid=$pid) 已退出 status=$st；${delay}s 后重启（连续退避第 $WEB_BACKOFF 次）"
+}
+
+schedule_listen_retry() {
+	local delay
+	LISTEN_BACKOFF=$((LISTEN_BACKOFF + 1))
+	delay=$(backoff_delay "$LISTEN_BACKOFF")
+	LISTEN_NEXT_AT=$(( $(now_s) + delay ))
+	log WARN "监听仍未就绪，${delay}s 后重试（连续退避第 $LISTEN_BACKOFF 次）"
+}
+
+bring_up_listener() { # web 起来后：保证监听；成功顺带记重启次数
+	local api='' n2=''
+	if ensure_listener; then
+		if refresh_listen_state; then
+			if [ "$LISTEN_EVER_UP" = 1 ]; then
+				LISTEN_RESTARTS=$((LISTEN_RESTARTS + 1))
+				log WARN "监听已重新拉起 pid=$LISTEN_PID（累计重启 $LISTEN_RESTARTS 次）"
+			else
+				LISTEN_EVER_UP=1
+				log INFO "监听已拉起 pid=$LISTEN_PID"
+			fi
+			LISTEN_BACKOFF=0
+			api=$(fetch_api || true)
+			[ -n "$api" ] && n2=$(api_get "$api" notifier || true)
+			[ -n "${n2:-}" ] && LAST_NOTIFIER=$n2
+			return 0
+		fi
+	fi
+	return 1
+}
+
+cmd_run() {
+	# 单实例：flock（有就用）或 mkdir 锁
+	if ! acquire_lock; then
+		printf 'lannd: 另一个 lannd run 已持有锁 %s，退出\n' "$LOCK_FILE" >&2
+		return 1
+	fi
+	local other
+	other=$(read_supervisor_pid || true)
+	if [ -n "${other:-}" ] && [ "$other" != "$$" ]; then
+		printf 'lannd: 看护进程已在运行 (pid %s)，退出\n' "$other" >&2
+		release_lock
+		return 1
+	fi
+
+	[ "${LANND_DETACHED:-0}" = 1 ] || LOG_STDERR=1
+	STOP=0
+	SLEEP_PID=''
+	trap 'STOP=1; if [ -n "$SLEEP_PID" ]; then kill "$SLEEP_PID" 2>/dev/null || true; fi' TERM INT
+
+	STARTED_EPOCH=$(now_s)
+	STARTED_ISO=$(iso_now)
+	printf '%s\n%s\n' "$$" "$SELF" >"$PID_FILE"
+	LAST_NOTIFIER=$(resolve_notifier)
+	log INFO "看护进程启动 pid=$$ bin=$LANN_BIN state=$LANND_STATE web_addr=$LANND_WEB_ADDR"
+	if [ -n "${LANND_WEB_ARGS:-}" ]; then log INFO "额外 web 参数: $LANND_WEB_ARGS"; fi
+	warn_no_auth
+
+	# 上次被 kill -9 时可能留下 web / 监听孤儿，先清掉（只杀命令行精确匹配的）
+	write_running_status
+	cleanup_web_orphans
+	cleanup_listener_orphans
+
+	# ---- 启动阶段：起 web -> 等 API -> 拉起监听 ----
+	spawn_web
+	if wait_api_ready; then
+		local api='' n=''
+		api=$(fetch_api || true)
+		[ -n "$api" ] && n=$(api_get "$api" notifier || true)
+		[ -n "${n:-}" ] && LAST_NOTIFIER=$n
+		if bring_up_listener; then
+			log INFO "启动阶段完成：web pid=$WEB_PID 监听 pid=$LISTEN_PID"
+		else
+			log WARN "启动阶段监听未拉起，进入监督循环重试"
+			schedule_listen_retry
+		fi
+	else
+		log WARN "启动阶段 web API 未就绪，进入监督循环"
+	fi
+	write_running_status
+
+	# ---- 监督循环（每 2s）----
+	local last_write last_snap now snap api lr lp api_fail
+	last_write=$(now_s)
+	last_snap=''
+	api_fail=0
+	while [ "$STOP" -eq 0 ]; do
+		now=$(now_s)
+		# 1) web 子进程
+		if [ "$WEB_PID" -gt 0 ] 2>/dev/null && pid_alive "$WEB_PID"; then
+			# 稳定运行 30s 后清空退避，下次异常重新从 1s 开始
+			if [ "$WEB_BACKOFF" -gt 0 ] && [ $((now - WEB_UP_SINCE)) -ge 30 ]; then
+				WEB_BACKOFF=0
+			fi
+			# 2) web 活着 -> 同步监听状态；掉了就 POST 拉起
+			api=$(fetch_api || true)
+			if [ -z "$api" ]; then
+				api_fail=$((api_fail + 1))
+				if [ "$api_fail" -eq 1 ] || [ $((api_fail % 15)) -eq 0 ]; then
+					log WARN "web API 不可达（连续第 $api_fail 次）"
+				fi
+			else
+				api_fail=0
+				lr=$(api_get "$api" listen_running || true)
+				if [ "$lr" = true ]; then
+					lp=$(api_get "$api" listen_pid || true)
+					LISTEN_PID=$(sanitize_int "${lp:-0}" 0)
+					LISTEN_RUNNING=true
+					LISTEN_EVER_UP=1
+					LISTEN_BACKOFF=0
+				else
+					LISTEN_PID=0
+					LISTEN_RUNNING=false
+					if [ "$(now_s)" -ge "$LISTEN_NEXT_AT" ]; then
+						# bring_up_listener 成功时会自己记 WARN（含新 pid 和累计次数）
+						if ! bring_up_listener; then
+							schedule_listen_retry
+						fi
+					fi
+				fi
+				local n2=''
+				n2=$(api_get "$api" notifier || true)
+				[ -n "${n2:-}" ] && LAST_NOTIFIER=$n2
+			fi
+		else
+			# web 死了：记录 + 清孤儿监听 + 按退避重启
+			if [ "$WEB_PID" -gt 0 ] 2>/dev/null; then
+				web_died
+				cleanup_listener_orphans
+				LISTEN_NEXT_AT=0
+			fi
+			if [ "$(now_s)" -ge "$WEB_NEXT_AT" ]; then
+				spawn_web
+				if wait_api_ready; then
+					log INFO "web 已重启 pid=$WEB_PID，重新确认监听"
+					if ! bring_up_listener; then
+						schedule_listen_retry
+					fi
+				else
+					log WARN "web 重启后 API 仍不可达"
+				fi
+			fi
+		fi
+
+		now=$(now_s)
+		snap="$WEB_PID:$WEB_RESTARTS:$LISTEN_PID:$LISTEN_RUNNING:$LISTEN_RESTARTS"
+		if [ "$snap" != "$last_snap" ] || [ $((now - last_write)) -ge 5 ]; then
+			write_running_status
+			last_write=$now
+			last_snap=$snap
+		fi
+		# 用后台 sleep + wait，让 SIGTERM 立刻打断 2s 心跳
+		sleep 2 &
+		SLEEP_PID=$!
+		wait "$SLEEP_PID" 2>/dev/null || true
+		SLEEP_PID=''
+	done
+
+	# ---- 收到 TERM/INT：优雅停 web（web 会先 SIGINT 监听）、清残留、写停止状态 ----
+	trap '' TERM INT
+	log INFO "收到停止信号，开始关闭"
+	if [ "$WEB_PID" -gt 0 ] 2>/dev/null && pid_alive "$WEB_PID"; then
+		log INFO "优雅停止 web pid=$WEB_PID（web 会先停掉它管理的监听）"
+		stop_pid "$WEB_PID" "web" "$WEB_STOP_GRACE"
+	fi
+	WEB_PID=0
+	LISTEN_PID=0
+	LISTEN_RUNNING=false
+	cleanup_listener_orphans
+	atomic_status_write false 0 "$STARTED_ISO" 0 0 false "$WEB_RESTARTS" 0 false "$LISTEN_RESTARTS" "$LAST_NOTIFIER" || true
+	rm -f -- "$PID_FILE"
+	release_lock
+	log INFO "看护进程退出 pid=$$"
+	return 0
+}
+
+# ---------------------------------------------------------------------------
+# logs / usage / 入口
+# ---------------------------------------------------------------------------
+cmd_logs() {
+	local follow=0 n=40 arg
+	while [ $# -gt 0 ]; do
+		arg=$1
+		case $arg in
+			-f|-F) follow=1 ;;
+			-n)
+				shift
+				n=${1:-40}
+				;;
+			-n*)
+				n=${arg#-n}
+				;;
+			-h|--help)
+				usage
+				return 0
+				;;
+			*)
+				printf 'lannd: logs 未知参数: %s\n' "$arg" >&2
+				return 2
+				;;
+		esac
+		shift
+	done
+	case ${n:-} in ''|*[!0-9]*) n=40 ;; esac
+	if [ ! -r "$LANND_LOG" ]; then
+		printf 'lannd: 还没有日志 %s\n' "$LANND_LOG" >&2
+		return 1
+	fi
+	if [ "$follow" = 1 ]; then
+		tail -n "$n" -F -- "$LANND_LOG"
+	else
+		tail -n "$n" -- "$LANND_LOG"
+	fi
+}
+
+usage() {
+	cat <<'EOF'
+lannd —— lann 的看护进程（Android proot / 无 systemd 环境）
+
+分工：lannd 直接看护 lann web；监听（listen）由 web 管理，lannd 轮询
+      /api/status 监督，掉了就 POST /api/listen/start 拉回来。
+
+用法:
+  lannd start            启动（幂等；等 web + 监听都就绪才返回 0）
+  lannd boot             同 start（给 dsh-go 引擎插件在引擎启动时调用）
+  lannd stop             停止看护进程，web 与监听一起关
+  lannd restart          stop 之后 start
+  lannd status [--json]  查看状态；--json 打印单行 JSON（给插件解析），退出码恒 0
+  lannd logs [-f] [-n N] 看 lannd 日志（默认 40 行，-f 跟踪）
+  lannd run              前台跑看护循环（调试用；start 后台调用的就是它）
+  lannd help             本帮助
+
+环境变量 / 配置文件（可写在 lannd.conf，模板见 lannd.conf.example）:
+  LANND_CONF         配置文件路径（默认脚本同目录 lannd.conf）
+  LANN_BIN           lann 可执行文件（默认 ../../lann，回退 PATH）
+  LANND_STATE        状态目录（默认 ~/.config/lann/daemon）
+  LANND_WEB_ADDR     web 监听地址（默认 0.0.0.0:8787）
+  LANND_WEB_ARGS     追加到 lann web 的参数
+  LANND_NOTIFIER     覆盖 status.json 的 notifier 字段（默认读 lann 配置 / web API）
+
+状态文件: $LANND_STATE/{lannd.pid,status.json,lannd.log,web.log,web-listen.log}
+EOF
+}
+
+CMD=${1:-}
+[ $# -gt 0 ] && shift
+case $CMD in
+	start|boot) cmd_start ;;
+	stop) cmd_stop ;;
+	restart) cmd_restart ;;
+	status) cmd_status "$@" ;;
+	run) cmd_run ;;
+	logs) cmd_logs "$@" ;;
+	''|help|-h|--help) usage ;;
+	*)
+		printf 'lannd: 未知子命令: %s\n\n' "$CMD" >&2
+		usage >&2
+		exit 2
+		;;
+esac
+

@@ -32,6 +32,9 @@
     # 6) 网页控制台（可选）
     lann web --addr 0.0.0.0:8787     # 浏览器打开 http://<本机IP>:8787
 
+    # 7) 手机本机常驻（listen + web 一起跑，收通知弹 Android 通知）
+    deploy/android/lannd start
+
 首次运行会在配置目录生成 node-id；同一台机器跑两个 lann 进程做测试时必须用不同的 --state-dir，否则会共用 node id 而互相丢包。
 
 ## 批量发送与网页控制台
@@ -45,7 +48,42 @@
 - lann web 是单文件内嵌的本地控制台：发送、发现、启停监听、看日志、跑 doctor，全部通过本机 lann 子进程执行。
 - 网页默认 127.0.0.1:8787；手机或另一台机器访问用 --addr 0.0.0.0:8787。**没有登录**，只接受同源 POST，局域网暴露前确认网络可信。
 - 想让它常驻（关掉终端/回合后还在），用 scripts/web.sh start 0.0.0.0:8787；stop/status 同理。直接放后台的普通 job 可能被环境回收，所以脚本用 setsid 脱离终端。
+- 手机本机推荐用 `deploy/android/lannd`：listen + web 一起常驻、自动重拉、收通知弹 Android 通知，见下面两节。
 - 网页里的 send/discover 会自动用 <state-dir>/client 作为独立 state-dir，避免和监听共用 node id 而互相丢包。
+
+## Android 手机通知（dsh-go 手机桥）
+
+手机本机（Android + dsh-go App）可以把收到的通知直接弹成 **Android 系统通知**，走 dsh-go App 的手机桥，不需要 root、不需要 Termux:API：
+
+    cd /root/workspace/lann
+    make build
+    lann config init          # 生成 ~/.config/lann/config.json
+    # 把 config.json 里的 "notify": {"backend": "auto"} 改成 "backend": "android"
+    lann doctor               # notifier=android，"android bridge" 行应为 connected
+    lann listen               # 收到通知 -> Android 通知栏
+
+- 桥：dsh-go App 每次启动会重写 `/var/lib/dsh-app/phone/bridge.json`（unix abstract socket + token）；`notify.backend=android` 通过它调用 App 的 `notify` 工具。App 不在跑时桥文件会过期/连不上，通知无处可弹。
+- 描述文件路径可用 `LANN_DSH_BRIDGE=/path/to/bridge.json` 覆盖（测试或换位置时用）。
+- 一个进程维持**一条持久连接**，单条通知约 20–70ms；`lann listen` 是同步投递，持续高频（>20 条/秒）时发送端会排队变慢，普通用途足够。
+- 失败语义：显式 `backend=android` 且桥不可用时 `lann listen` 启动即失败、doctor 的 android bridge 行 FAIL；`backend=auto` 的链是 android → notify-send → 日志，桥不在会自动退回，发送端仍能收到 ACK（ack 成功但只写了日志）。
+- 通知标题 = title，正文 = body；能识别发送方名字时正文末尾附 `来自 <node>`。
+
+## 守护进程 lannd（listen + web 一起常驻）
+
+`deploy/android/lannd` 是给手机准备的 supervisor（纯 bash，无 systemd）：
+
+    deploy/android/lannd start      # 后台常驻：web(:8787) 拉起并看护 listen(:47890)
+    deploy/android/lannd status     # 一行状态；--json 给脚本/插件
+    deploy/android/lannd logs       # 守护日志（-f 跟随，-n N 行数）
+    deploy/android/lannd restart
+    deploy/android/lannd stop       # 连 listen + web 一起停
+
+- 分工：lannd 直接看护 `lann web`，监听由 web 通过 `POST /api/listen/start` 拉起并看管；lannd 每 2 秒轮询 `/api/status`，哪个挂了就重拉（退避 1/2/4/8/15/30 秒），重拉次数写进状态文件。
+- 网页里的「监听运行中」是真实状态；在网页点「停止监听」会被守护在几秒内拉回，要真正全停用 `lannd stop`。
+- 状态/日志：`~/.config/lann/daemon/`（status.json / lannd.log / web.log / web-listen.log）。
+- 默认 `LANND_WEB_ADDR=0.0.0.0:8787`，方便手机/局域网/Tailscale 访问；**网页没有登录**，只接受同源 POST，仅限可信网络。只想本机用就设 `LANND_WEB_ADDR=127.0.0.1:8787`。
+- 自启：dsh-go 插件 `local-lann` 在引擎每次启动时执行 `lannd boot`，之后每 60 秒看护；App 输入框上方有状态条，面板里可启停/重启。proot 没有开机自启，手机重启后等 dsh-go 引擎起来，lannd 会自动恢复。
+- 配置模板：`deploy/android/lannd.conf.example`（拷成脚本同目录的 `lannd.conf`，或用 `LANND_CONF=/path` 指定）。
 
 ## 配置
 
@@ -97,6 +135,7 @@
 |---|---|---|
 | Linux | notify-send → 日志 | 无桌面/无 D-Bus 时自动回退日志；exec 后端可接任意脚本 |
 | Windows | PowerShell WinRT Toast → 日志 | 首次用 lann setup windows-appid 注册 HKCU AppID；防火墙需放行 UDP 47890 |
+| Android（dsh-go） | dsh-go 手机桥 → Android 通知 | 配 notify.backend=android；App 在跑才有效；auto 时桥不可用退回 notify-send/日志 |
 | macOS / 其他 | 日志 | 只保留 Notifier 接口，未实现平台适配（按需求不做 macOS 版） |
 
 自定义后端：notify.backend=exec + notify.exec="notify-wrapper --flag"，命令会拿到 LANN_TITLE / LANN_BODY / LANN_LEVEL / LANN_TAG / LANN_SENDER 环境变量。
@@ -163,3 +202,5 @@ Go 1.22+（本机用 1.27.5）；依赖固定 golang.org/x/net v0.33.0，GOPROXY
 - 本机（Android proot）无法运行 -race：ThreadSanitizer 不支持该 VMA 范围，属环境限制。
 - 单包 payload 上限约 1400 字节（max_frame 1472）；超限报错，不做分片。
 - 仅 IPv4；JSON 载荷（BSON/QUIC 只留接口）；发送端不做广播（P2P only）。
+- Android 通知后端依赖 dsh-go App 的手机桥（/var/lib/dsh-app/phone/bridge.json）；App 被杀后桥断开，后续通知会失败/退回日志。
+- 本机（Android proot）没有 systemd/cron 开机自启：重启手机后要等 dsh-go 引擎起来，插件才会把 lannd 拉起。

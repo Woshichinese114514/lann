@@ -44,9 +44,15 @@ func (n *notifySend) Notify(ctx context.Context, msg Notification) error {
 
 func (n *notifySend) Name() string { return "notify-send" }
 
-// platformBackends returns the automatic backend chain for Linux.
+// platformBackends returns the automatic backend chain for Linux. The dsh-go
+// phone bridge (Android) wins when reachable, then notify-send, then log.
 func platformBackends(r Runner, log *slog.Logger) []Notifier {
-	out := make([]Notifier, 0, 1)
+	out := make([]Notifier, 0, 2)
+	if ok, detail := AndroidBridgeStatus(); ok {
+		out = append(out, &androidBridge{log: log})
+	} else {
+		log.Debug("notifier: android bridge unavailable", "detail", detail)
+	}
 	if _, err := exec.LookPath("notify-send"); err == nil {
 		out = append(out, &notifySend{runner: r})
 	} else {
@@ -64,6 +70,8 @@ func newNamed(name string, r Runner, log *slog.Logger) (Notifier, error) {
 		return &notifySend{runner: r}, nil
 	case "toast":
 		return nil, fmt.Errorf("notifier: the toast backend is only available on Windows")
+	case "android":
+		return newAndroidBridge(log)
 	default:
 		return nil, fmt.Errorf("notifier: unknown backend %q", name)
 	}

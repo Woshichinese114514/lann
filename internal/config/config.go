@@ -42,6 +42,9 @@ const (
 	BackendExec       = "exec"
 	BackendNotifySend = "notify-send"
 	BackendToast      = "toast"
+	// BackendAndroid posts to the Android notification shade through the
+	// dsh-go phone bridge (Linux / Android proot hosts only).
+	BackendAndroid = "android"
 )
 
 // Config is the on-disk configuration.
@@ -305,7 +308,7 @@ func (c *Config) Validate() error {
 			c.Security.DedupeTTL.Duration, c.Discovery.Heartbeat.Duration)
 	}
 	switch c.Notify.Backend {
-	case BackendAuto, BackendLog, BackendExec, BackendNotifySend, BackendToast:
+	case BackendAuto, BackendLog, BackendExec, BackendNotifySend, BackendToast, BackendAndroid:
 	default:
 		return fmt.Errorf("config: notify.backend %q is not supported", c.Notify.Backend)
 	}

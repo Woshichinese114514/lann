@@ -15,5 +15,8 @@ func platformBackends(r Runner, log *slog.Logger) []Notifier {
 }
 
 func newNamed(name string, r Runner, log *slog.Logger) (Notifier, error) {
+	if name == "android" {
+		return newAndroidBridge(log)
+	}
 	return nil, fmt.Errorf("notifier: backend %q is not available on this platform", name)
 }

@@ -16,6 +16,10 @@ func TestDefaultsValid(t *testing.T) {
 	if c.Network.Port != DefaultPort || c.Network.Group != DefaultGroup {
 		t.Fatalf("unexpected defaults: %+v", c.Network)
 	}
+	c.Notify.Backend = BackendAndroid
+	if err := c.Validate(); err != nil {
+		t.Fatalf("backend %q rejected: %v", BackendAndroid, err)
+	}
 }
 
 func TestLoadPartialAndUnknownField(t *testing.T) {

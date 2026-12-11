@@ -160,7 +160,7 @@ func New(backend string, r Runner, execCommand string, log *slog.Logger) (Notifi
 			return nil, errors.New("notifier: exec backend requires a command")
 		}
 		return NewExec(r, execCommand), nil
-	case "notify-send", "toast":
+	case "notify-send", "toast", "android":
 		n, err := newNamed(backend, r, log)
 		if err != nil {
 			return nil, err

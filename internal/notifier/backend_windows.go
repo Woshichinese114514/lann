@@ -55,6 +55,8 @@ func newNamed(name string, r Runner, log *slog.Logger) (Notifier, error) {
 		return &toastNotifier{runner: r}, nil
 	case "notify-send":
 		return nil, fmt.Errorf("notifier: the notify-send backend is only available on Linux")
+	case "android":
+		return newAndroidBridge(log)
 	default:
 		return nil, fmt.Errorf("notifier: unknown backend %q", name)
 	}

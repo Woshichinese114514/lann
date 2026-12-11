@@ -1,0 +1,33 @@
+# ============================================================================
+# lannd 配置模板
+#
+# 用法：复制到脚本同目录 lannd.conf（或任意位置，启动时用
+#       LANND_CONF=/path/to/lannd.conf 指定）。lannd 会用 . 直接 source 本文件，
+#       所以写法就是普通 shell 变量赋值，不要有 set -u 不友好的东西。
+# 所有项都可省略：省略即使用下面注释里的默认值。
+# ============================================================================
+
+# lann 可执行文件路径。
+# 默认：本脚本 ../../lann（仓库根二进制）；不存在时回退到 PATH 里的 lann。
+# LANN_BIN=/root/workspace/lann/lann
+
+# 状态目录：lannd.pid / status.json / *.log 都放这里，启动时 mkdir -p 且 chmod 700。
+# 默认：$HOME/.config/lann/daemon
+# LANND_STATE=$HOME/.config/lann/daemon
+
+# lann web 的监听地址（HTTP）。
+# 默认：0.0.0.0:8787
+# ⚠ lannd web 没有任何认证：绑 0.0.0.0 意味着同一局域网里任何人都能发通知、
+#   看状态、启停监听。只给本机 / Tailscale 用就改成 127.0.0.1:8787。
+# LANND_WEB_ADDR=0.0.0.0:8787
+
+# 追加给 lann web 的参数（可放 --peer 10.0.0.5:47890 之类）。
+# 注意：lannd 自己会传 --addr/--log-level/--state-dir，这里的 --state-dir
+# 会覆盖 lannd 的（不推荐，监听日志路径会跟着变）。
+# LANND_WEB_ARGS=""
+
+# 覆盖 status.json 里的 notifier 字段。
+# 默认：优先用 lann web 的 /api/status 返回的真实通知后端名，其次读
+#       $HOME/.config/lann/config.json 的 notify.backend，都没有就是 auto。
+# lannd 不会设置通知后端；Android 后端由 lann 的配置决定。
+# LANND_NOTIFIER=android

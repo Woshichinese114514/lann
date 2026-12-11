@@ -1,0 +1,138 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>lann 控制台</title>
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<header>
+  <div class="title-row">
+    <h1>lann 控制台</h1>
+    <span class="muted" id="page-tip">本页只编排本机 CLI，不直接联网</span>
+    <button id="refresh" class="ghost" type="button">刷新</button>
+  </div>
+  <div id="status-pills" class="pills"></div>
+  <div id="status-meta" class="muted small"></div>
+</header>
+
+<main>
+  <section class="card">
+    <h2>发送通知</h2>
+    <form id="send-form">
+      <label>目标 <span class="hint">IP:端口 或节点名</span>
+        <input name="to" id="to" placeholder="127.0.0.1:47890 或 laptop" required autocomplete="off">
+      </label>
+      <label>标题 <span class="hint">{n} = 序号，{total} = 总数</span>
+        <input name="title" id="title" placeholder="构建完成 {n}/{total}" autocomplete="off">
+      </label>
+      <label>正文 <span class="hint">可留空</span>
+        <textarea name="body" id="body" rows="2" placeholder="耗时 42s"></textarea>
+      </label>
+      <div class="row">
+        <label>级别
+          <select name="level" id="level">
+            <option value="info">info</option>
+            <option value="warn">warn</option>
+            <option value="error">error</option>
+          </select>
+        </label>
+        <label>条数
+          <input name="repeat" id="repeat" type="number" value="1" min="1" max="1000">
+        </label>
+        <label>速率/秒 <span class="hint">0 = 不限</span>
+          <input name="rate" id="rate" type="number" value="0" min="0" max="1000" step="1">
+        </label>
+        <label>等 ACK 秒 <span class="hint">0 = 不等</span>
+          <input name="wait" id="wait" type="number" value="5" min="0" max="60" step="0.5">
+        </label>
+      </div>
+      <button type="submit" id="send-btn">发送</button>
+      <p class="hint">测本机地址（如 127.0.0.1:47890）前要先在下面启动监听，否则没人回 ACK，会 exit=4。</p>
+    </form>
+    <pre id="send-result" class="result" hidden></pre>
+  </section>
+
+  <section class="card">
+    <h2>发现节点</h2>
+    <div class="row">
+      <label>等待秒数
+        <input id="discover-timeout" type="number" value="3" min="1" max="10" step="1">
+      </label>
+      <button id="discover-btn" type="button">扫描</button>
+    </div>
+    <div id="peers" class="table-wrap"></div>
+  </section>
+
+  <section class="card">
+    <h2>监听与日志</h2>
+    <div class="row">
+      <button id="listen-start" type="button">启动监听</button>
+      <button id="listen-stop" type="button" class="ghost">停止监听</button>
+      <span id="listen-state" class="state">未运行</span>
+    </div>
+    <pre id="listen-log" class="result log">(暂无日志)</pre>
+  </section>
+
+  <section class="card">
+    <h2>自检</h2>
+    <div class="row">
+      <button id="doctor-btn" type="button">运行 lann doctor</button>
+      <span class="hint">检查网卡、组播、端口、密钥、通知后端、静态 peer。监听运行时端口被占用，端口检查会显示 FAIL，可先停止监听再自检。</span>
+    </div>
+    <div id="doctor-result" class="table-wrap"></div>
+  </section>
+
+  <section class="card guide">
+    <h2>使用指导</h2>
+
+    <h3>这个页面能做什么</h3>
+    <p>它把 lann 的 CLI 包成按钮：发送、发现、启停监听、自检。真正的收发由本机的 <code>lann</code> 子进程执行，页面本身不直接碰网络。</p>
+    <ul>
+      <li>发送：等价于 <code>lann send --to ... --title ... --wait 5s</code>；条数 &gt; 1 时加 <code>--repeat</code>，速率 &gt; 0 时加 <code>--rate</code>。</li>
+      <li>发现：等价于 <code>lann discover --timeout 3s</code>，组播探测 + 静态 peer 单播探测。</li>
+      <li>监听：后台起 <code>lann listen --log-file ...</code>，日志在下方，停止时发 SIGINT（会广播 BYE）。</li>
+    </ul>
+
+    <h3>命令行速查</h3>
+    <pre class="cli">lann listen                                  # 常驻收
+lann send --to 100.64.0.5:47890 --title hi --body there
+lann send --to laptop --title "批 {n}/{total}" --repeat 50 --rate 20
+lann discover --timeout 3s --json
+lann doctor --json
+lann config init | show | example
+lann setup windows-appid                     # Windows Toast 首次注册</pre>
+
+    <h3>配置与密钥</h3>
+    <ul>
+      <li>配置默认在 <code>~/.config/lann/config.json</code>，首次可以 <code>lann config init</code> 生成。</li>
+      <li>同一台机器跑多个 lann 实例一定要给不同 <code>--state-dir</code>，否则共用 node id 会互相丢包。</li>
+      <li>密钥：<code>head -c 32 /dev/urandom | base64 &gt; ~/.config/lann/key</code>，两端放同一份；有 key 就强制签名校验。</li>
+      <li>只做完整性校验，不加密：不要把密钥或敏感内容放进通知正文。</li>
+    </ul>
+
+    <h3>Tailscale / 虚拟局域网</h3>
+    <ul>
+      <li>组播在 tailscale0 / zt / wg / tun 上通常不通，默认会跳过；用静态 peer 单播。</li>
+      <li><code>lann listen --no-multicast --peer 100.64.0.5:47890</code></li>
+      <li><code>lann send --to 100.64.0.5:47890 --title hi</code>；按名字发送时 send 的 <code>--port</code> 要和接收端一致。</li>
+      <li>本页发送用 IP 最稳，名字发现需要先扫描到节点。</li>
+    </ul>
+
+    <h3>排错</h3>
+    <ul>
+      <li>发送 exit=4（等 ACK 超时）：对端没起 listen、端口/防火墙不通、两边密钥不一致。</li>
+      <li>exit=5：对端收到但弹通知失败（看对端日志）。</li>
+      <li>发现为空：组播被挡；点「自检」看 interfaces 是否 joined，或改用静态 peer。</li>
+      <li>Windows 不弹 Toast：先运行 <code>lann setup windows-appid</code>，再放行 UDP 端口。</li>
+      <li>无桌面 Linux / 手机：通知后端是 log，只能在日志里看到（本页日志区或 --log-file）。</li>
+    </ul>
+
+    <h3>安全提醒</h3>
+    <p>本页面没有登录，默认只监听 127.0.0.1。用 <code>--addr 0.0.0.0:8787</code> 暴露到局域网前请确认网络可信；页面只接受同源 POST，但任何能访问的人都能发通知、启停监听。</p>
+  </section>
+</main>
+<script src="/app.js"></script>
+</body>
+</html>
