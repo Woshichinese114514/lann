@@ -142,7 +142,10 @@
 
 ## Tailscale / 虚拟局域网
 
-组播在虚拟网卡上通常不通，所以：
+> ⚠️ 本机（Android proot）限制：tailscaled 跑的是 --tun=userspace-networking，**没有 TUN 网卡，100.x 不是本机地址**。UDP 发到 100.x（包括发给自己 100.93.217.37）不会回环到本地监听，也进不了 tailnet——实测永远 exit=4。
+> 手机跨机请用同 Wi-Fi 的 192.168.x 地址；要远程走 Tailscale 得用 tailscale serve（把 web API 或 TCP 桥暴露到 tailnet），不能直接发 UDP。下面 100.x 的写法只适用于有 TUN 的普通 Linux/Windows/macOS。
+
+组播在虚拟网卡上通常不通，所以（普通机器，有 TUN 时）：
 
     # 知道对端 Tailscale IP 就直接发；发现靠静态 peer
     lann listen --no-multicast --peer 100.64.0.5:47890
