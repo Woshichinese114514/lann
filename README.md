@@ -29,7 +29,22 @@
     # 5) 看谁在线
     lann discover --timeout 3s
 
+    # 6) 网页控制台（可选）
+    lann web --addr 0.0.0.0:8787     # 浏览器打开 http://<本机IP>:8787
+
 首次运行会在配置目录生成 node-id；同一台机器跑两个 lann 进程做测试时必须用不同的 --state-dir，否则会共用 node id 而互相丢包。
+
+## 批量发送与网页控制台
+
+    lann send --to laptop --title "批 {n}/{total}" --body "第 {n} 条" --repeat 50 --rate 20
+    lann web --addr 0.0.0.0:8787
+
+- --repeat N：发 N 条，标题/正文里的 {n} / {total} 会替换成序号和总数；消息 ID 每条都不同。
+- --rate R：每秒最多 R 条（0 = 不限速）；配合 --wait 0 可以压测，配合 --wait 5s 则逐条等 ACK。
+- --repeat 的输出是汇总：acked/failed/elapsed/rate/p50/p95，--json 可脚本消费。
+- lann web 是单文件内嵌的本地控制台：发送、发现、启停监听、看日志、跑 doctor，全部通过本机 lann 子进程执行。
+- 网页默认 127.0.0.1:8787；手机或另一台机器访问用 --addr 0.0.0.0:8787。**没有登录**，只接受同源 POST，局域网暴露前确认网络可信。
+- 网页里的 send/discover 会自动用 <state-dir>/client 作为独立 state-dir，避免和监听共用 node id 而互相丢包。
 
 ## 配置
 
@@ -113,7 +128,7 @@ loopback 组播在本机可用；若 wlan0 组播被系统挡住，discover 会�
 ## 构建与发布
 
     make build        # 本机 linux-arm64 静态二进制
-    make test         # 单元测试
+    make test         # 单元测试（含 cmd/lann 的 web 辅助函数测试）
     make integration  # 真实 UDP loopback 集成测试
     make cross        # dist/{linux-arm64,linux-amd64,windows-amd64}
     make dist         # build + cross
@@ -134,6 +149,8 @@ Go 1.22+（本机用 1.27.5）；依赖固定 golang.org/x/net v0.33.0，GOPROXY
 | 2000 条突发 | 2000/2000 收到（225ms） |
 | CLI 进程级 30 次 send | 30/30 ack，30 条通知，62ms/次 |
 | CLI 进程级 100 次 send | 100/100 ack，100 条通知，86ms/次 |
+| --repeat 20 逐条 ACK | 20/20 ack，904 条/秒，p50 0.87ms |
+| --repeat 30 --rate 200 --wait 0 | 30/30 收到，165 条/秒（受 200/s 限速） |
 
 突发是 UDP fire-and-forget，早期版本 1000 条突发只到 545/1000；把接收缓冲调到 4MB 后 2000 条也 100% 收到。CLI 每次调用都要起进程、读配置、开 socket，所以单次 60–90ms；需要高吞吐就别走多次进程，直接用引擎（send 加 --repeat 也留待后续）。
 

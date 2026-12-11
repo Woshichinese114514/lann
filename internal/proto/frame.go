@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"encoding/binary"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -95,8 +96,14 @@ func NewSenderID() (SenderID, error) {
 // Hex renders the id as 16 lowercase hex characters.
 func (m MsgID) Hex() string { return hex.EncodeToString(m[:]) }
 
+// MarshalJSON renders the id as a hex string so API output stays readable.
+func (m MsgID) MarshalJSON() ([]byte, error) { return json.Marshal(m.Hex()) }
+
 // Hex renders the id as 16 lowercase hex characters.
 func (s SenderID) Hex() string { return hex.EncodeToString(s[:]) }
+
+// MarshalJSON renders the id as a hex string so API output stays readable.
+func (s SenderID) MarshalJSON() ([]byte, error) { return json.Marshal(s.Hex()) }
 
 // ParseMsgID parses a 16 character hex message id.
 func ParseMsgID(s string) (MsgID, error) {
