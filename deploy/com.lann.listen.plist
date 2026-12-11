@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>com.lann.listen</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/usr/local/bin/lann</string>
+    <string>listen</string>
+    <string>--log-file</string>
+    <string>/tmp/lann.log</string>
+  </array>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>StandardOutPath</key><string>/tmp/lann.out.log</string>
+  <key>StandardErrorPath</key><string>/tmp/lann.err.log</string>
+</dict>
+</plist>

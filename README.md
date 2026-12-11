@@ -1,0 +1,128 @@
+# lann — 局域网通知（Go，单二进制）
+
+在同一局域网（含 Tailscale / WireGuard 等虚拟局域网）里把桌面通知发给另一台机器。
+
+    lann listen     # 常驻收包 -> 弹系统通知（无桌面时写日志）
+    lann send       # 构造 NOTIFY -> UDP 单播 -> 等 ACK
+    lann discover   # 看在线节点（组播探测 + 静态 peer）
+
+- 传输：UDP 单播（P2P），组播只用于发现；可选 HMAC-SHA256 预共享密钥
+- 可靠性：应用层 ACK + 重试；去重键 (SenderID, MsgID)
+- 零依赖：除 golang.org/x/net（逐网卡组播）外全部标准库，CGO 关闭，静态二进制
+
+> 注意：只做 P2P 单播发送；组播广播发送留了接口但 v1 不实现。消息不加密（仅完整性 + 来源校验），见「安全模型」。
+
+## 快速开始
+
+    # 1) 生成默认配置（~/.config/lann/config.json）
+    lann config init
+
+    # 2) 自检：网卡、组播、端口、密钥、通知后端
+    lann doctor
+
+    # 3) A 机常驻接收
+    lann listen
+
+    # 4) B 机发送（IP 从 Tailscale 或局域网拿到）
+    lann send --to 100.64.0.5:47890 --title "构建完成" --body "耗时 42s"
+
+    # 5) 看谁在线
+    lann discover --timeout 3s
+
+首次运行会在配置目录生成 node-id；同一台机器跑两个 lann 进程做测试时必须用不同的 --state-dir，否则会共用 node id 而互相丢包。
+
+## 配置
+
+默认路径 os.UserConfigDir()/lann/config.json（Linux/macOS: ~/.config/lann/），flag 覆盖文件，环境变量少量覆盖（LANN_NAME / LANN_PORT / LANN_GROUP / LANN_KEY_FILE / LANN_LOG_LEVEL）。
+
+    {
+      "name": "pc-01",
+      "node_id": "",
+      "network": {
+        "port": 47890,
+        "group": "239.255.42.99",
+        "max_frame": 1472,
+        "interfaces": [],
+        "exclude_interfaces": ["lo", "docker0", "veth*", "virbr*", "br-*"],
+        "multicast_ttl": 1
+      },
+      "discovery": {
+        "heartbeat": "30s",
+        "peer_ttl": "90s",
+        "probe_count": 3,
+        "probe_interval": "500ms"
+      },
+      "security": {
+        "mode": "auto",
+        "key_file": "",
+        "replay_window": "5m",
+        "dedupe_ttl": "10m"
+      },
+      "notify": {"backend": "auto", "min_level": "info", "exec": ""},
+      "peers": ["192.168.1.20:47890"],
+      "log": {"level": "info", "format": "text", "file": ""}
+    }
+
+- network.interfaces 为空时自动选择 up、非 loopback、有 IPv4、支持组播的网卡；显式 --interface 会强制使用（可测 lo）。
+- 名字以 tailscale / zt / wg / tun / tap / utun 开头的网卡视为虚拟网卡，默认不组播，只走静态 peer 单播。
+- discovery.peer_ttl 必须 ≥ heartbeat；security.dedupe_ttl 必须 ≥ 2 × heartbeat。
+
+## 密钥与安全模型
+
+- 任一进程有 key 文件就签名并验签（mode=auto 自动升级为强制）；没有 key 时明文运行并打印一次警告。
+- mode=require：没有 key 直接启动失败；mode=off：既不签也不验（仅调试）。
+- key 文件内容可以是 hex、base64 或 ≥16 字节原文；权限非 0600 会警告。
+- 生成：head -c 32 /dev/urandom | base64 > ~/.config/lann/key，两台机器放同一份。
+- 不加密：载荷在局域网明文可见，HMAC 只保证完整性与来源。不要把密钥/敏感内容放进通知正文。
+
+## 平台
+
+| 平台 | 通知后端 | 说明 |
+|---|---|---|
+| Linux | notify-send → 日志 | 无桌面/无 D-Bus 时自动回退日志；exec 后端可接任意脚本 |
+| Windows | PowerShell WinRT Toast → 日志 | 首次用 lann setup windows-appid 注册 HKCU AppID；防火墙需放行 UDP 47890 |
+| macOS / 其他 | 日志 | 只保留 Notifier 接口，未实现平台适配（按需求不做 macOS 版） |
+
+自定义后端：notify.backend=exec + notify.exec="notify-wrapper --flag"，命令会拿到 LANN_TITLE / LANN_BODY / LANN_LEVEL / LANN_TAG / LANN_SENDER 环境变量。
+
+## Tailscale / 虚拟局域网
+
+组播在虚拟网卡上通常不通，所以：
+
+    # 知道对端 Tailscale IP 就直接发；发现靠静态 peer
+    lann listen --no-multicast --peer 100.64.0.5:47890
+    lann send --to 100.64.0.5:47890 --title hi --body there
+
+    # 用名字发送：discover 默认走组播；虚拟网卡下用静态 peer 做单播探测
+    lann send --port 47890 --to laptop --title hi --body there
+
+注意 send 用临时端口收 ACK，但组播探测仍发往配置里的 port，所以 send 的 --port 要和接收端一致（默认 47890）。
+
+## 同一台机器自测
+
+    /tmp/lann listen --interface lo --state-dir /tmp/lannA --port 47890 --count 1 --log-file /tmp/a.log &
+    /tmp/lann send --to 127.0.0.1:47890 --state-dir /tmp/lannB --title 测试 --body 你好 --wait 3s
+    /tmp/lann discover --interface lo --port 47890 --state-dir /tmp/lannC --timeout 2s
+
+loopback 组播在本机可用；若 wlan0 组播被系统挡住，discover 会给出提示，改用 --peer。
+
+## 退出码
+
+0 成功；2 用法/配置错误；3 安全拒绝；4 等 ACK 超时；5 接收端通知投递失败；6 传输层错误。
+
+## 构建与发布
+
+    make build        # 本机 linux-arm64 静态二进制
+    make test         # 单元测试
+    make integration  # 真实 UDP loopback 集成测试
+    make cross        # dist/{linux-arm64,linux-amd64,windows-amd64}
+    make dist         # build + cross
+
+Go 1.22+（本机用 1.27.5）；依赖固定 golang.org/x/net v0.33.0，GOPROXY 默认 goproxy.cn。
+
+## 测试与已知限制
+
+- go test ./... 全绿；真实 socket 集成测试见 test/e2e_loopback_test.go（-tags integration）。
+- 本机（Android proot）无法运行 -race：ThreadSanitizer 不支持该 VMA 范围，属环境限制。
+- 单包 payload 上限约 1400 字节（max_frame 1472）；超限报错，不做分片。
+- 仅 IPv4；JSON 载荷（BSON/QUIC 只留接口）；发送端不做广播（P2P only）。

@@ -1,0 +1,16 @@
+[Unit]
+Description=lann LAN notification listener
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/lann listen --config %h/.config/lann/config.json
+Restart=on-failure
+RestartSec=3
+# 无桌面会话时通知会回退到日志；要看日志可以加 --log-file
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=default.target
