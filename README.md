@@ -208,3 +208,14 @@ Go 1.22+（本机用 1.27.5）；依赖固定 golang.org/x/net v0.33.0，GOPROXY
 - 仅 IPv4；JSON 载荷（BSON/QUIC 只留接口）；发送端不做广播（P2P only）。
 - Android 通知后端依赖 dsh-go App 的手机桥（/var/lib/dsh-app/phone/bridge.json）；App 被杀后桥断开，后续通知会失败/退回日志。
 - 本机（Android proot）没有 systemd/cron 开机自启：重启手机后要等 dsh-go 引擎起来，插件才会把 lannd 拉起。
+
+## 关于本项目：vibe coding 产物
+
+这个项目基本是「vibe coding」写出来的：需求说个大概，代码主要由 AI 生成、反复迭代，人来试用和挑毛病。它能跑，也确实在本机日常用着，但请预期：
+
+- 可能有**不少 bug**，尤其是边界情况、平台差异（Windows / Android / 各种网络环境）和异常路径；
+- 文档与实现可能偶尔对不上，发现欢迎提 issue 指出；
+- 协议 v1 只保证「目前够用」，后续仍可能调整；
+- 不建议直接用在关键生产链路上，请自行评估风险。
+
+用着有问题请见谅，欢迎提 issue / PR，或者直接 fork 改。
